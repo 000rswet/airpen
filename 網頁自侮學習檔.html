@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>ESP32S3 AirPen 手機端系統</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: sans-serif; }
+    body { background: #121212; color: #fff; overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
+    
+    /* 頂部控制列 */
+    #toolbar {
+      display: flex; gap: 10px; padding: 12px; background: #1e1e1e;
+      border-bottom: 1px solid #333; z-index: 10; align-items: center;
+    }
+    button {
+      padding: 10px 16px; border: none; border-radius: 8px; font-size: 14px;
+      font-weight: bold; cursor: pointer; background: #333; color: #fff;
+    }
+    #btnConnect { background: #007bff; }
+    #btnConnect.connected { background: #28a745; }
+    #status { font-size: 12px; color: #aaa; margin-left: auto; }
+
+    /* 畫布區域 */
+    #canvas { flex: 1; background: #181818; touch-action: none; }
+
+    /* 虛擬空中游標 */
+    #cursor {
+      position: fixed; width: 20px; height: 20px; border-radius: 50%;
+      background: rgba(255, 75, 75, 0.8); border: 2px solid #fff;
+      pointer-events: none; transform: translate(-50%, -50%);
+      z-index: 999; transition: transform 0.05s, background 0.1s;
+    }
+    #cursor.clicking {
+      background: #00ff88; transform: translate(-50%, -50%) scale(1.4);
+    }
+  </style>
+</head>
+<body>
+
+  <div id="toolbar">
+    <button id="btnConnect">連線 AirPen</button>
+    <button id="btnCenter" class="virtual-btn">游標置中</button>
+    <button id="btnColor" class="virtual-btn">換色</button>
+    <button id="btnClear" class="virtual-btn">清除</button>
+    <div id="status">未連線</div>
+  </div>
+
+  <canvas id="canvas"></canvas>
+  <div id="cursor"></div>
+
+  <script>
+    const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+    const CHAR_UUID    = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const cursor = document.getElementById('cursor');
+    const statusText = document.getElementById('status');
+
+    // 設定畫布解析度
+    function resizeCanvas() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight - document.getElementById('toolbar').offsetHeight;
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    // 游標與畫筆狀態
+    let curX = window.innerWidth / 2;
+    let curY = window.innerHeight / 2;
+    let lastDrawX = null;
+    let lastDrawY = null;
+    let wasBtnPressed = false;
+
+    const colors = ['#00ff88', '#ff4b4b', '#00bfff', '#ffcc00', '#ffffff'];
+    let colorIdx = 0;
+
+    // 靈敏度設定（可依手感調整）
+    const SENSITIVITY_X = 0.25;
+    const SENSITIVITY_Y = 0.25;
+
+    // 按鈕功能綁定
+    document.getElementById('btnCenter').onclick = () => {
+      curX = window.innerWidth / 2;
+      curY = window.innerHeight / 2;
+    };
+    document.getElementById('btnColor').onclick = () => {
+      colorIdx = (colorIdx + 1) % colors.length;
+    };
+    document.getElementById('btnClear').onclick = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    };
+
+    // 連線 BLE
+    document.getElementById('btnConnect').addEventListener('click', async () => {
+      try {
+        statusText.innerText = "搜尋中...";
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ name: 'ESP32S3-AirPen' }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        const char = await service.getCharacteristic(CHAR_UUID);
+
+        await char.startNotifications();
+        char.addEventListener('characteristicvaluechanged', handleData);
+
+        document.getElementById('btnConnect').classList.add('connected');
+        document.getElementById('btnConnect').innerText = "已連線";
+        statusText.innerText = "運作中";
+      } catch (err) {
+        statusText.innerText = "連線失敗: " + err;
+      }
+    });
+
+    // 解析 ESP32 傳來的資料: G:gx,gy,gz|A:ax,ay,az|R:pitch,roll|B:1
+    function handleData(event) {
+      const text = new TextDecoder().decode(event.target.value);
+      const parts = text.split('|');
+      if (parts.length < 4) return;
+
+      const gyro = parts[0].replace('G:', '').split(',').map(Number);
+      const btn = parseInt(parts[3].replace('B:', ''));
+
+      // 利用角速度移動游標（若發現上下或左右相反，將 += 改為 -= 即可）
+      const gx = gyro[0]; // 上下俯仰角速度
+      const gz = gyro[2]; // 左右偏航角速度
+
+      curX -= gz * SENSITIVITY_X;
+      curY -= gx * SENSITIVITY_Y;
+
+      // 限制游標不超出螢幕邊界
+      curX = Math.max(0, Math.min(window.innerWidth, curX));
+      curY = Math.max(0, Math.min(window.innerHeight, curY));
+
+      cursor.style.left = curX + 'px';
+      cursor.style.top = curY + 'px';
+
+      // 處理 BOOT 鍵（模擬滑鼠左鍵）
+      if (btn === 1) {
+        cursor.classList.add('clicking');
+
+        // 1. 剛按下的瞬間：檢查游標是否停留在網頁按鈕上（觸發左鍵點擊）
+        if (!wasBtnPressed) {
+          const elem = document.elementFromPoint(curX, curY);
+          if (elem && elem.classList.contains('virtual-btn')) {
+            elem.click();
+          }
+        }
+
+        // 2. 若游標在畫布區域：執行繪圖
+        const rect = canvas.getBoundingClientRect();
+        if (curY >= rect.top) {
+          const canvasY = curY - rect.top;
+          if (lastDrawX !== null && lastDrawY !== null) {
+            ctx.strokeStyle = colors[colorIdx];
+            ctx.lineWidth = 4;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(lastDrawX, lastDrawY);
+            ctx.lineTo(curX, canvasY);
+            ctx.stroke();
+          }
+          lastDrawX = curX;
+          lastDrawY = canvasY;
+        }
+      } else {
+        cursor.classList.remove('clicking');
+        lastDrawX = null;
+        lastDrawY = null;
+      }
+
+      wasBtnPressed = (btn === 1);
+    }
+  </script>
+</body>
+</html>
